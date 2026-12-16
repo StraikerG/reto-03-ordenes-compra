@@ -1,0 +1,1015 @@
+# Plantilla de CD hacia WebSphere (estructura reutilizable por ambiente y proyecto).
+#
+# ESTADO: DESACTIVADA por defecto (deployMode=none en quien llama). 'validate' verifica
+# datos y artefactos SIN conectarse a servidores. 'apply' implementa, con aprobacion
+# manual previa (Environment por ambiente): backup (copia de WAR + metadatos),
+# desinstalar/instalar/save/verificar cada WAR, y un reinicio manual separado con su
+# propia aprobacion (stage CDRestart). Topologia 'cluster' (sync de nodos, reinicio de
+# miembros del cluster) y AdminConfig.extract()/retencion de backups siguen en diseno,
+# ver cobis/resources/websphere/DISENO_APPLY.md. El modo 'plan' no esta implementado.
+#
+# Reutilizacion:
+#   - El ambiente se resuelve por la rama (igualdad exacta) con branchEnvironments.
+#   - Los datos de cada ambiente viven en 'environments.<id>.deploy' (sin secretos).
+#   - Los artefactos permitidos se declaran en 'deployArtifacts' (por proyecto).
+#   - Ampliar a QA Fixes (qa1) o PROD (prd) = agregar el id a environmentsInScope
+#     y completar sus datos pendientes; no requiere cambiar esta plantilla.
+#
+# Datos requeridos por ambiente: ver cobis/resources/websphere/README.md
+parameters:
+  - name: agentPool
+    type: string
+    default: 'onpremise-bdr-agentes-transv-devops'
+  # 'validate' y 'apply' estan implementados; cualquier otro valor se rechaza al compilar.
+  - name: deployMode
+    type: string
+    default: 'validate'
+    values:
+      - validate
+      - apply
+  - name: branchEnvironments
+    type: object
+    default: []
+  - name: environmentsInScope
+    type: object
+    default: []
+  - name: environments
+    type: object
+    default: {}
+  - name: deployArtifacts
+    type: object
+    default: []
+  # Alias del repositorio del Master Pipeline declarado en el pipeline que llama.
+  - name: pipelineRepoAlias
+    type: string
+    default: 'pipelineRef'
+  # Identificador corto y estable del repositorio del proyecto (p. ej. 'garantias-designer').
+  # Se usa como primer nivel de la carpeta de backup en el NFS, para aislar la retencion
+  # entre proyectos distintos que comparten un mismo ambiente. No es el alias de checkout.
+  - name: repositoryId
+    type: string
+    default: ''
+  # Seguro EN YAML para el reinicio: con false (por defecto) el stage CDRestart
+  # no se compila ni ejecuta. Es complementario a la aprobacion del Environment,
+  # cuya configuracion remota no se puede verificar desde aqui.
+  - name: enableRestart
+    type: boolean
+    default: false
+
+stages:
+  - stage: CDValidate
+    displayName: 'CD validation (deployment disabled)'
+    dependsOn: PublishArtifacts
+    condition: succeeded()
+    jobs:
+      - job: ValidateDeployConfig
+        displayName: 'Validate CD data and artifacts (no server access)'
+        pool:
+          name: ${{ parameters.agentPool }}
+        workspace:
+          clean: all
+        steps:
+          - checkout: ${{ parameters.pipelineRepoAlias }}
+            path: pipeline-ref
+            displayName: 'Checkout Master Pipeline scripts'
+
+          - ${{ each artifact in parameters.deployArtifacts }}:
+              - task: DownloadPipelineArtifact@2
+                displayName: 'Download ${{ artifact.pipelineArtifact }}'
+                inputs:
+                  buildType: current
+                  artifactName: ${{ artifact.pipelineArtifact }}
+                  targetPath: '$(Pipeline.Workspace)/cd-artifacts/${{ artifact.id }}'
+
+          - bash: |
+              set -euo pipefail
+
+              command -v python3 >/dev/null || {
+                echo "##vso[task.logissue type=error]python3 no está instalado."
+                exit 1
+              }
+
+              python3 "$(Pipeline.Workspace)/pipeline-ref/cobis/resources/websphere/validate_deploy_config.py"
+            displayName: 'Validate CD configuration (offline)'
+            env:
+              DEPLOY_MODE: ${{ parameters.deployMode }}
+              BRANCH_ENVIRONMENTS: ${{ convertToJson(parameters.branchEnvironments) }}
+              ENVIRONMENTS_IN_SCOPE: ${{ convertToJson(parameters.environmentsInScope) }}
+              ENVIRONMENTS: ${{ convertToJson(parameters.environments) }}
+              DEPLOY_ARTIFACTS: ${{ convertToJson(parameters.deployArtifacts) }}
+              ARTIFACTS_ROOT: '$(Pipeline.Workspace)/cd-artifacts'
+
+  # 'apply' reutiliza la validacion offline (arriba), agrega una aprobacion manual y el
+  # paso de backup (copia de WAR + metadatos de instalacion, solo lectura/copia, via
+  # sudo -n a cobisadmin). El resto del flujo (uninstall/install/save, extract de la
+  # configuracion del nodo, reinicio manual) esta en diseno, ver
+  # cobis/resources/websphere/DISENO_APPLY.md, y todavia NO se ejecuta.
+  #
+  # El Environment de aprobacion se resuelve por rama (igualdad exacta, mismo patron que
+  # branchEnvironments en microFrontendTemplate.yml), porque azureEnvironment es un dato
+  # por ambiente (environments.<id>.deploy.azureEnvironment), no un parametro fijo.
+  - ${{ if eq(parameters.deployMode, 'apply') }}:
+      - ${{ each rule in parameters.branchEnvironments }}:
+          - ${{ if eq(rule.branch, variables['Build.SourceBranch']) }}:
+              - ${{ each env in parameters.environments }}:
+                  - ${{ if eq(env.key, rule.env) }}:
+                      - stage: CDApply
+                        displayName: 'CD apply (backup, uninstall/install/save/verify; cluster sync and extract pending)'
+                        dependsOn: CDValidate
+                        condition: succeeded()
+                        jobs:
+                          - deployment: ApplyDeployConfig
+                            displayName: 'Apply CD (backup, uninstall/install/save/verify)'
+                            environment: ${{ env.value.deploy.azureEnvironment }}
+                            pool:
+                              name: ${{ parameters.agentPool }}
+                            strategy:
+                              runOnce:
+                                deploy:
+                                  steps:
+                                    # GUARDA DE DESTINO (provisional): se ejecuta ANTES de backup, copia al
+                                    # NFS o uninstall/install. El 'target' de cada ambiente está en formato
+                                    # AdminConfig (cell=...,node=...,server=...), que NO es el formato de
+                                    # opciones de AdminApp.install (-node/-server o -MapModulesToServers). No se
+                                    # convierte por suposición: mientras no haya un destino standalone
+                                    # inequívoco y confirmado (ver DISENO_APPLY.md / Instalaciones), el apply se
+                                    # DETIENE aquí con exit 1, sin tocar NFS ni WebSphere.
+                                    - bash: |
+                                        set -uo pipefail
+
+                                        # EXPECTED_TARGET y CURRENT_ENVIRONMENT son referencias INDEPENDIENTES,
+                                        # fijadas abajo en 'env:' (NO derivadas de TARGETS_JSON). Para este
+                                        # piloto DEV el destino standalone confirmado por Instalaciones (consulta
+                                        # de solo lectura de Profile04) es cell=celldev,node=AppServer04,server=server1.
+                                        python3 - <<'GUARDA_DESTINO'
+                                        import json, os, sys
+
+                                        topology = os.environ.get("TOPOLOGY", "")
+                                        current_env = os.environ.get("CURRENT_ENVIRONMENT", "")
+                                        expected = os.environ.get("EXPECTED_TARGET", "")
+
+                                        def detener(msg):
+                                            sys.stderr.write(
+                                                "##vso[task.logissue type=error]" + msg + "\n"
+                                            )
+                                            sys.exit(1)
+
+                                        # Cluster fuera de alcance: se detiene CDApply antes de cualquier
+                                        # backup/NFS/instalacion. El codigo que genera -cluster queda intacto,
+                                        # pero el apply de cluster no se habilita en este cambio.
+                                        if topology == "cluster":
+                                            detener(
+                                                "Topology 'cluster' fuera de alcance: se detiene 'apply' antes de "
+                                                "cualquier backup/copia/instalacion. El flujo de cluster sigue en "
+                                                "diseno (ver DISENO_APPLY.md)."
+                                            )
+
+                                        if topology != "standalone":
+                                            detener(
+                                                "Topology '{0}' no soportada: solo 'standalone' esta habilitado en "
+                                                "este piloto.".format(topology)
+                                            )
+
+                                        # Piloto acotado a DEV: cualquier otro ambiente se rechaza aunque el
+                                        # target coincida.
+                                        if current_env != "dev":
+                                            detener(
+                                                "Ambiente '{0}' no habilitado para 'apply' standalone: solo 'dev' "
+                                                "esta confirmado en este piloto.".format(current_env)
+                                            )
+
+                                        if not expected:
+                                            detener("EXPECTED_TARGET no esta definido en la guarda.")
+
+                                        def parsear_target(crudo):
+                                            # Devuelve dict {cell,node,server} exigiendo las tres claves, unicas,
+                                            # no vacias y sin claves extra. Devuelve None si algo no cuadra.
+                                            partes = [p for p in crudo.split(",")]
+                                            visto = {}
+                                            for parte in partes:
+                                                if "=" not in parte:
+                                                    return None
+                                                k, _, v = parte.partition("=")
+                                                k = k.strip()
+                                                v = v.strip()
+                                                if not k or not v:
+                                                    return None
+                                                if k in visto:
+                                                    return None  # clave duplicada
+                                                visto[k] = v
+                                            if set(visto.keys()) != {"cell", "node", "server"}:
+                                                return None  # faltante o clave extra
+                                            return visto
+
+                                        esperado = parsear_target(expected)
+                                        if esperado is None:
+                                            detener(
+                                                "EXPECTED_TARGET mal formado: '{0}'.".format(expected)
+                                            )
+
+                                        try:
+                                            targets = json.loads(os.environ["TARGETS_JSON"])
+                                        except Exception as e:
+                                            detener("TARGETS_JSON invalido: {0}".format(e))
+
+                                        if not isinstance(targets, dict) or not targets:
+                                            detener("TARGETS_JSON vacio o con formato inesperado.")
+
+                                        for artifact_id, obj in targets.items():
+                                            crudo = (obj or {}).get("target", "")
+                                            if not crudo:
+                                                detener(
+                                                    "Artefacto '{0}': 'target' vacio o ausente.".format(artifact_id)
+                                                )
+                                            actual = parsear_target(crudo)
+                                            if actual is None:
+                                                detener(
+                                                    "Artefacto '{0}': 'target' incompleto, con claves duplicadas "
+                                                    "o mal formado: '{1}'.".format(artifact_id, crudo)
+                                                )
+                                            if actual != esperado:
+                                                detener(
+                                                    "Artefacto '{0}': 'target' {1} no coincide con el destino DEV "
+                                                    "confirmado {2}. Se detiene 'apply' antes de backup/NFS/instalacion."
+                                                    .format(artifact_id, actual, esperado)
+                                                )
+
+                                        print(
+                                            "GUARD OK: standalone/dev con destino confirmado "
+                                            + expected
+                                            + " para todos los artefactos."
+                                        )
+                                        GUARDA_DESTINO
+                                      displayName: 'GUARD: standalone target verified against confirmed DEV (stops apply before any NFS/WebSphere write)'
+                                      env:
+                                        TARGETS_JSON: ${{ convertToJson(env.value.deploy.targets) }}
+                                        TOPOLOGY: ${{ env.value.deploy.topology }}
+                                        CURRENT_ENVIRONMENT: ${{ env.key }}
+                                        EXPECTED_TARGET: 'cell=celldev,node=AppServer04,server=server1'
+                                    # Paso 2 del diseño (backup), parcial: copia el WAR actual y escribe los
+                                    # metadatos de instalacion ya conocidos (appName/contextRoot/target). NO usa
+                                    # wsadmin todavia (AdminConfig.extract y el identificador de la app quedan
+                                    # pendientes, ver DISENO_APPLY.md). Via la conexion existente (sshUser) y
+                                    # 'sudo -n' a cobisadmin, igual que las pruebas de solo lectura ya hechas.
+                                    - ${{ each artifact in parameters.deployArtifacts }}:
+                                        - ${{ each target in env.value.deploy.targets }}:
+                                            - ${{ if eq(target.key, artifact.id) }}:
+                                                - bash: |
+                                                    set -uo pipefail
+
+                                                    valida() {
+                                                      local nombre="$1" valor="$2" patron="$3"
+                                                      if ! [[ "$valor" =~ $patron ]]; then
+                                                        echo "ERROR: El valor de ${nombre} no es válido."
+                                                        exit 1
+                                                      fi
+                                                    }
+
+                                                    valida BACKUP_USER "${BACKUP_USER}" '^[a-z_][a-z0-9_-]*$'
+                                                    if [[ "${BACKUP_USER}" == "root" ]]; then
+                                                      echo "ERROR: No se permite comprobar como root."
+                                                      exit 1
+                                                    fi
+
+                                                    salida="$(mktemp)"
+                                                    errores="$(mktemp)"
+                                                    trap 'rm -f -- "$salida" "$errores"' EXIT
+
+                                                    echo "=== Backup de ${WAR_NAME} (build ${BUILD_ID}) ==="
+                                                    echo "No se instala, desinstala, actualiza ni reinicia nada. Solo copia de solo lectura."
+
+                                                    ssh \
+                                                      -o BatchMode=yes \
+                                                      -o ConnectTimeout=10 \
+                                                      -o StrictHostKeyChecking=yes \
+                                                      "${SSH_USER}@${SSH_HOST}" \
+                                                      sudo -n -u "${BACKUP_USER}" /bin/sh -s -- \
+                                                        "${NFS_PATH}" "${WAR_NAME}" "${REPO_ID}" "${BUILD_ID}" \
+                                                        "${APP_NAME}" "${CONTEXT_ROOT}" "${TARGET}" \
+                                                      <<'REMOTE' >"$salida" 2>"$errores"
+                                                    set -u
+
+                                                    nfs="$1"; war="$2"; repo_id="$3"; build_id="$4"
+                                                    app_name="$5"; context_root="$6"; target="$7"
+
+                                                    echo "IDENTIDAD $(id -un)"
+
+                                                    origen="${nfs}/${war}"
+                                                    if [ ! -f "$origen" ]; then
+                                                      echo "CHECK backup FALLA el WAR actual no existe en ${origen}"
+                                                      exit 0
+                                                    fi
+
+                                                    backup_dir="${nfs}/backup/${repo_id}/${build_id}"
+                                                    if ! mkdir -p -- "$backup_dir" 2>/tmp/backup_mkdir_err_$$; then
+                                                      detalle_mkdir="$(cat /tmp/backup_mkdir_err_$$ 2>/dev/null)"
+                                                      rm -f -- /tmp/backup_mkdir_err_$$
+                                                      echo "CHECK backup FALLA no se pudo crear ${backup_dir}: ${detalle_mkdir}"
+                                                      exit 0
+                                                    fi
+                                                    rm -f -- /tmp/backup_mkdir_err_$$
+
+                                                    destino="${backup_dir}/${war}"
+                                                    if [ -e "$destino" ]; then
+                                                      echo "CHECK backup FALLA ya existe un backup en ${destino}; no se sobrescribe"
+                                                      exit 0
+                                                    fi
+
+                                                    if ! cp -p -- "$origen" "$destino"; then
+                                                      echo "CHECK backup FALLA no se pudo copiar ${origen} a ${destino}"
+                                                      exit 0
+                                                    fi
+
+                                                    nombre_base="${war%.war}"
+                                                    meta="${backup_dir}/metadata_${nombre_base}.json"
+                                                    {
+                                                      printf '{\n'
+                                                      printf '  "war": "%s",\n' "$war"
+                                                      printf '  "appName": "%s",\n' "$app_name"
+                                                      printf '  "contextRoot": "%s",\n' "$context_root"
+                                                      printf '  "target": "%s",\n' "$target"
+                                                      printf '  "buildId": "%s"\n' "$build_id"
+                                                      printf '}\n'
+                                                    } > "$meta"
+
+                                                    echo "CHECK backup OK $(ls -ln -- "$destino" | awk '{print "bytes="$5}')"
+                                                    REMOTE
+                                                    codigo=$?
+
+                                                    bloqueo=""
+                                                    if [ "$codigo" -eq 255 ]; then
+                                                      bloqueo="no se pudo abrir la conexión SSH como ${SSH_USER}"
+                                                    elif ! grep -qx "IDENTIDAD ${BACKUP_USER}" "$salida"; then
+                                                      bloqueo="no es posible ejecutar como ${BACKUP_USER} sin interacción con 'sudo -n' desde ${SSH_USER} (código ${codigo})"
+                                                    fi
+
+                                                    echo "=== Resumen ==="
+                                                    if [ -n "$bloqueo" ]; then
+                                                      echo "##vso[task.logissue type=error]Backup de ${WAR_NAME}: BLOQUEADA (${bloqueo})."
+                                                      if [ -s "$errores" ]; then
+                                                        echo "Detalle: $(head -c 300 "$errores" | tr '\r\n' '  ')"
+                                                      fi
+                                                      exit 1
+                                                    fi
+
+                                                    resultado="$(grep -m1 '^CHECK backup ' "$salida" || true)"
+                                                    echo "${resultado#CHECK backup }"
+                                                    case "$resultado" in
+                                                      "CHECK backup OK"*) echo "OK: backup de ${WAR_NAME} completo (WAR + metadatos)." ;;
+                                                      *)
+                                                        echo "##vso[task.logissue type=error]Backup de ${WAR_NAME} falló: ${resultado#CHECK backup }"
+                                                        exit 1
+                                                        ;;
+                                                    esac
+                                                  displayName: 'Backup WAR: ${{ artifact.war }} (copy only, no wsadmin)'
+                                                  env:
+                                                    SSH_USER: ${{ env.value.sshUser }}
+                                                    SSH_HOST: ${{ env.value.sshHost }}
+                                                    BACKUP_USER: ${{ env.value.nfsReadAsUser }}
+                                                    NFS_PATH: ${{ env.value.nfsPath }}
+                                                    WAR_NAME: ${{ artifact.war }}
+                                                    REPO_ID: ${{ parameters.repositoryId }}
+                                                    BUILD_ID: '$(Build.BuildId)'
+                                                    APP_NAME: ${{ target.value.appName }}
+                                                    CONTEXT_ROOT: ${{ target.value.contextRoot }}
+                                                    TARGET: ${{ target.value.target }}
+
+                                    # Paso 3 del diseño: copia el WAR nuevo (ya descargado por CDValidate) al
+                                    # NFS, con un nombre temporal de esta corrida (no sobrescribe el WAR activo
+                                    # todavia). Necesario porque wsadmin corre en el servidor, no en el agente;
+                                    # el agente solo tiene los artefactos descargados localmente.
+                                    - ${{ each artifact in parameters.deployArtifacts }}:
+                                        - task: DownloadPipelineArtifact@2
+                                          displayName: 'Download ${{ artifact.pipelineArtifact }} (for apply)'
+                                          inputs:
+                                            buildType: current
+                                            artifactName: ${{ artifact.pipelineArtifact }}
+                                            targetPath: '$(Pipeline.Workspace)/cd-apply-artifacts/${{ artifact.id }}'
+
+                                        - ${{ each target in env.value.deploy.targets }}:
+                                            - ${{ if eq(target.key, artifact.id) }}:
+                                                - bash: |
+                                                    set -uo pipefail
+
+                                                    errores="$(mktemp)"
+                                                    trap 'rm -f -- "$errores"' EXIT
+
+                                                    war_local="$(find "${ARTIFACT_DIR}" -maxdepth 1 -type f -name '*.war' | head -n1)"
+                                                    if [ -z "$war_local" ] || [ ! -f "$war_local" ]; then
+                                                      echo "##vso[task.logissue type=error]No se encontró el WAR descargado en ${ARTIFACT_DIR}."
+                                                      exit 1
+                                                    fi
+
+                                                    # Validacion de los componentes de ruta que se pasan a ssh: SSH no
+                                                    # conserva un argv remoto; concatena los argumentos con espacios
+                                                    # para construir la cadena que ejecuta el servidor. Por eso ni el
+                                                    # NFS ni el nombre del WAR pueden ir vacios ni contener caracteres
+                                                    # (espacio, salto de linea, comillas, glob) que rompan esa cadena.
+                                                    case "${NFS_PATH}" in
+                                                      "" | *[!A-Za-z0-9/._-]*)
+                                                        echo "##vso[task.logissue type=error]NFS_PATH invalido o vacio."
+                                                        exit 1 ;;
+                                                    esac
+                                                    case "${WAR_NAME}" in
+                                                      "" | */* | *[!A-Za-z0-9._-]*)
+                                                        echo "##vso[task.logissue type=error]WAR_NAME invalido o vacio."
+                                                        exit 1 ;;
+                                                    esac
+                                                    case "${BUILD_ID}" in
+                                                      "" | *[!A-Za-z0-9._-]*)
+                                                        echo "##vso[task.logissue type=error]BUILD_ID invalido o vacio."
+                                                        exit 1 ;;
+                                                    esac
+
+                                                    # Rutas remotas calculadas en el AGENTE (solo variables, sin
+                                                    # logica remota citada). Se transporta a un '.part' temporal y
+                                                    # solo la Fase B (2a conexion, siguiente step) lo valida y renombra.
+                                                    nombre_base="${WAR_NAME%.war}"
+                                                    remoto_final="${NFS_PATH}/.apply_${nombre_base}_${BUILD_ID}.war"
+                                                    remoto_part="${remoto_final}.part"
+                                                    tam_local="$(wc -c < "$war_local" | tr -d '[:space:]')"
+
+                                                    echo "=== Fase A: transporte de ${WAR_NAME} al NFS (build ${BUILD_ID}) ==="
+                                                    echo "Destino temporal '.part', no sobrescribe el WAR activo todavia."
+
+                                                    # FASE A: transporte PURO. El comando remoto es minimo (dd a una
+                                                    # ruta ya calculada); NO hay script multilinea citado ni heredoc
+                                                    # que ocupe stdin. El WAR viaja por stdin y 'dd' lo escribe. Se
+                                                    # comprueba el codigo de salida de ssh Y de la tuberia
+                                                    # (PIPESTATUS); si cualquiera falla, NO se pasa a Fase B y se
+                                                    # intenta limpiar el '.part' aunque la transferencia fallara.
+                                                    cat -- "$war_local" | ssh \
+                                                      -o BatchMode=yes \
+                                                      -o ConnectTimeout=10 \
+                                                      -o StrictHostKeyChecking=yes \
+                                                      "${SSH_USER}@${SSH_HOST}" \
+                                                      sudo -n -u "${BACKUP_USER}" dd "of=${remoto_part}" bs=1048576 \
+                                                      2>"$errores"
+                                                    # PIPESTATUS se captura COMPLETO en una sola asignacion,
+                                                    # inmediatamente despues de la tuberia.
+                                                    estado_pipe=("${PIPESTATUS[@]}")
+                                                    cod_cat="${estado_pipe[0]}"
+                                                    cod_ssh="${estado_pipe[1]}"
+
+                                                    # Manejo de error unificado: ante fallo de 'cat', fallo de
+                                                    # SSH (incluido 255 = no se abrio la conexion) o interrupcion,
+                                                    # se intenta limpiar el '.part' parcial y NO se continúa a
+                                                    # la Fase B. No altera el WAR activo.
+                                                    if [ "$cod_cat" -ne 0 ] || [ "$cod_ssh" -ne 0 ]; then
+                                                      if [ "$cod_ssh" -eq 255 ]; then
+                                                        echo "##vso[task.logissue type=error]Copia de ${WAR_NAME}: BLOQUEADA (no se pudo abrir la conexión SSH como ${SSH_USER}, ssh=255)."
+                                                      else
+                                                        echo "##vso[task.logissue type=error]Fase A (transporte) de ${WAR_NAME} falló (cat=${cod_cat}, ssh=${cod_ssh}). No se continúa a la validación."
+                                                      fi
+                                                      [ -s "$errores" ] && echo "Detalle: $(head -c 300 "$errores" | tr '\r\n' '  ')"
+                                                      # Limpieza best-effort del '.part' parcial (conexion aparte,
+                                                      # comando minimo).
+                                                      ssh -o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=yes \
+                                                        "${SSH_USER}@${SSH_HOST}" \
+                                                        sudo -n -u "${BACKUP_USER}" rm -f -- "${remoto_part}" >/dev/null 2>&1 || true
+                                                      exit 1
+                                                    fi
+
+                                                    # Fase A OK: expone a la Fase B (siguiente step) el '.part', el
+                                                    # nombre final y el tamaño local para la comparacion byte a byte.
+                                                    echo "Fase A OK (tam_local=${tam_local} bytes transferidos al '.part')."
+                                                    echo "##vso[task.setvariable variable=warRemotoPart]${remoto_part}"
+                                                    echo "##vso[task.setvariable variable=warRemotoFinal]${remoto_final}"
+                                                    echo "##vso[task.setvariable variable=warTamLocal]${tam_local}"
+                                                  displayName: 'Copy new WAR to NFS: ${{ artifact.war }} (temp name, not yet installed)'
+                                                  env:
+                                                    SSH_USER: ${{ env.value.sshUser }}
+                                                    SSH_HOST: ${{ env.value.sshHost }}
+                                                    BACKUP_USER: ${{ env.value.nfsReadAsUser }}
+                                                    NFS_PATH: ${{ env.value.nfsPath }}
+                                                    WAR_NAME: ${{ artifact.war }}
+                                                    BUILD_ID: '$(Build.BuildId)'
+                                                    ARTIFACT_DIR: '$(Pipeline.Workspace)/cd-apply-artifacts/${{ artifact.id }}'
+
+                                                # FASE B: validacion y finalizacion. Conexion SSH DISTINTA que NO
+                                                # transporta ningun archivo, por eso su stdin queda libre para el
+                                                # heredoc de control. Compara el tamaño del '.part' remoto (wc -c)
+                                                # con el tamaño local; si no coinciden (transferencia truncada) o el
+                                                # '.part' no existe, falla y limpia el '.part'. Si coinciden, lo
+                                                # renombra al nombre final de forma atomica (mv).
+                                                - ${{ if eq(target.key, artifact.id) }}:
+                                                    - bash: |
+                                                        set -uo pipefail
+
+                                                        salida="$(mktemp)"
+                                                        errores="$(mktemp)"
+                                                        trap 'rm -f -- "$salida" "$errores"' EXIT
+
+                                                        # Revalida los componentes de ruta tambien aqui (step aparte).
+                                                        case "${NFS_PATH}" in
+                                                          "" | *[!A-Za-z0-9/._-]*)
+                                                            echo "##vso[task.logissue type=error]NFS_PATH invalido o vacio."
+                                                            exit 1 ;;
+                                                        esac
+                                                        case "${WAR_TAM_LOCAL}" in
+                                                          "" | *[!0-9]*)
+                                                            echo "##vso[task.logissue type=error]Tamaño local del WAR no disponible (Fase A no exportó warTamLocal)."
+                                                            exit 1 ;;
+                                                        esac
+                                                        if [ -z "${WAR_REMOTO_PART}" ] || [ -z "${WAR_REMOTO_FINAL}" ]; then
+                                                          echo "##vso[task.logissue type=error]Fase A no exportó las rutas del '.part' / final."
+                                                          exit 1
+                                                        fi
+
+                                                        echo "=== Fase B: validación de tamaño y finalización de ${WAR_NAME} ==="
+
+                                                        # 2a conexion: SIN tuberia de datos. El heredoc 'REMOTE' es el
+                                                        # unico ocupante de stdin de ssh y transporta el guion de
+                                                        # control. Las rutas se pasan como argumentos posicionales a
+                                                        # 'sh -s'; el guion remoto solo las referencia como $1/$2/$3.
+                                                        ssh \
+                                                          -o BatchMode=yes \
+                                                          -o ConnectTimeout=10 \
+                                                          -o StrictHostKeyChecking=yes \
+                                                          "${SSH_USER}@${SSH_HOST}" \
+                                                          sudo -n -u "${BACKUP_USER}" /bin/sh -s -- \
+                                                            "${WAR_REMOTO_PART}" "${WAR_REMOTO_FINAL}" "${WAR_TAM_LOCAL}" \
+                                                          <<'REMOTE' >"$salida" 2>"$errores"
+                                                        set -u
+
+                                                        part="$1"; final="$2"; tam_local="$3"
+
+                                                        echo "IDENTIDAD $(id -un)"
+
+                                                        if [ ! -f "$part" ]; then
+                                                          echo "CHECK war FALLA no existe el '.part' ${part}"
+                                                          exit 0
+                                                        fi
+
+                                                        tam_remoto="$(wc -c < "$part" | tr -d '[:space:]')"
+                                                        if [ "$tam_remoto" != "$tam_local" ]; then
+                                                          echo "CHECK war FALLA tamaño no coincide (local=${tam_local} remoto=${tam_remoto}); transferencia truncada"
+                                                          rm -f -- "$part"
+                                                          exit 0
+                                                        fi
+
+                                                        if [ -e "$final" ]; then
+                                                          echo "CHECK war FALLA ya existe ${final} de una corrida anterior"
+                                                          rm -f -- "$part"
+                                                          exit 0
+                                                        fi
+
+                                                        if ! mv -- "$part" "$final"; then
+                                                          echo "CHECK war FALLA no se pudo renombrar ${part} a ${final}"
+                                                          rm -f -- "$part"
+                                                          exit 0
+                                                        fi
+
+                                                        echo "CHECK war OK ${final} bytes=${tam_remoto}"
+                                                        REMOTE
+                                                        codigo=$?
+
+                                                        bloqueo=""
+                                                        if [ "$codigo" -eq 255 ]; then
+                                                          bloqueo="no se pudo abrir la conexión SSH como ${SSH_USER}"
+                                                        elif ! grep -qx "IDENTIDAD ${BACKUP_USER}" "$salida"; then
+                                                          bloqueo="no es posible ejecutar como ${BACKUP_USER} sin interacción con 'sudo -n' desde ${SSH_USER} (código ${codigo})"
+                                                        fi
+
+                                                        if [ -n "$bloqueo" ]; then
+                                                          echo "##vso[task.logissue type=error]Validación de ${WAR_NAME}: BLOQUEADA (${bloqueo})."
+                                                          [ -s "$errores" ] && echo "Detalle: $(head -c 300 "$errores" | tr '\r\n' '  ')"
+                                                          exit 1
+                                                        fi
+
+                                                        resultado="$(grep -m1 '^CHECK war ' "$salida" || true)"
+                                                        echo "${resultado#CHECK war }"
+                                                        case "$resultado" in
+                                                          "CHECK war OK"*) ;;
+                                                          *)
+                                                            echo "##vso[task.logissue type=error]Copia de ${WAR_NAME} falló en validación: ${resultado#CHECK war }"
+                                                            exit 1
+                                                            ;;
+                                                        esac
+                                                      displayName: 'Verify & finalize WAR on NFS: ${{ artifact.war }}'
+                                                      env:
+                                                        SSH_USER: ${{ env.value.sshUser }}
+                                                        SSH_HOST: ${{ env.value.sshHost }}
+                                                        BACKUP_USER: ${{ env.value.nfsReadAsUser }}
+                                                        NFS_PATH: ${{ env.value.nfsPath }}
+                                                        WAR_NAME: ${{ artifact.war }}
+                                                        WAR_REMOTO_PART: '$(warRemotoPart)'
+                                                        WAR_REMOTO_FINAL: '$(warRemotoFinal)'
+                                                        WAR_TAM_LOCAL: '$(warTamLocal)'
+                                    # Paso 3 del diseño: desinstala e instala cada WAR, uno por uno, sin
+                                    # reiniciar entre medio. Si cualquier install() falla, no se llama a save()
+                                    # (ver DISENO_APPLY.md). -usedefaultbindings sin -cluster en standalone;
+                                    # con -cluster si topology es cluster (clusterName validado por
+                                    # validate_deploy_config.py). El guion Jython se arma en el agente (con
+                                    # python3, a partir de DEPLOY_ARTIFACTS/TARGETS_JSON como texto plano ya
+                                    # resuelto) y se copia completo al remoto; no se usan directivas de
+                                    # plantilla (each/if) dentro del heredoc remoto, porque Azure DevOps no
+                                    # las admite embebidas en un bloque de texto (bash: | o heredoc).
+                                    - bash: |
+                                        set -uo pipefail
+
+                                        valida() {
+                                          local nombre="$1" valor="$2" patron="$3"
+                                          if ! [[ "$valor" =~ $patron ]]; then
+                                            echo "ERROR: El valor de ${nombre} no es válido."
+                                            exit 1
+                                          fi
+                                        }
+
+                                        valida WSADMIN_USER "${WSADMIN_USER}" '^[a-z_][a-z0-9_-]*$'
+                                        if [[ "${WSADMIN_USER}" == "root" ]]; then
+                                          echo "ERROR: No se permite comprobar como root."
+                                          exit 1
+                                        fi
+
+                                        command -v python3 >/dev/null || {
+                                          echo "##vso[task.logissue type=error]python3 no está instalado."
+                                          exit 1
+                                        }
+
+                                        guion_local="$(mktemp)"
+                                        salida="$(mktemp)"
+                                        errores="$(mktemp)"
+                                        trap 'rm -f -- "$guion_local" "$salida" "$errores"' EXIT
+
+                                        # Arma el guion Jython completo en el agente, en texto plano (sin
+                                        # directivas de plantilla): un uninstall/install/print por artefacto,
+                                        # usando DEPLOY_ARTIFACTS y TARGETS_JSON (mismo patron convertToJson ya
+                                        # usado en CDValidate y en el paso de reinicio), más -cluster solo si
+                                        # TOPOLOGY es 'cluster'.
+                                        python3 - "$guion_local" <<'ARMAR_GUION'
+                                        import json, os, sys
+
+                                        guion_local = sys.argv[1]
+                                        artefactos = json.loads(os.environ["DEPLOY_ARTIFACTS"])
+                                        targets = json.loads(os.environ["TARGETS_JSON"])
+                                        nfs = os.environ["NFS_PATH"]
+                                        build_id = os.environ["BUILD_ID"]
+                                        topology = os.environ["TOPOLOGY"]
+                                        cluster_name = os.environ.get("CLUSTER_NAME", "")
+
+                                        lineas = []
+                                        for artefacto in artefactos:
+                                            artifact_id = artefacto["id"]
+                                            war = artefacto["war"]
+                                            target = targets[artifact_id]
+                                            app_name = target["appName"]
+                                            context_root = target["contextRoot"]
+                                            nombre_base = war[:-4] if war.endswith(".war") else war
+                                            ruta_war_nuevo = "{0}/.apply_{1}_{2}.war".format(nfs, nombre_base, build_id)
+
+                                            opciones = "[-appname {0} -contextroot {1} -usedefaultbindings".format(app_name, context_root)
+                                            if topology == "cluster":
+                                                opciones += " -cluster {0}".format(cluster_name)
+                                            else:
+                                                # Standalone: construir -target WebSphere:cell=,node=,server= a partir
+                                                # del target PARSEADO (no texto crudo). La guarda de destino ya validó
+                                                # antes (fail-closed) que cell/node/server estén completos, únicos y
+                                                # coincidan con el destino DEV confirmado; aquí solo se reconstruyen
+                                                # en el orden cell,node,server exigido por AdminApp.install.
+                                                crudo = target.get("target", "")
+                                                partes = {}
+                                                for parte in crudo.split(","):
+                                                    k, _, v = parte.partition("=")
+                                                    partes[k.strip()] = v.strip()
+                                                opciones += " -target WebSphere:cell={0},node={1},server={2}".format(
+                                                    partes["cell"], partes["node"], partes["server"]
+                                                )
+                                            opciones += "]"
+
+                                            lineas.append('AdminApp.uninstall("{0}")'.format(app_name))
+                                            lineas.append('opciones = "{0}"'.format(opciones.replace('"', '\\"')))
+                                            lineas.append('AdminApp.install("{0}", opciones)'.format(ruta_war_nuevo))
+                                            lineas.append('print("CHECK install OK {0}")'.format(app_name))
+
+                                        lineas.append("AdminConfig.save()")
+                                        lineas.append('print("CHECK save OK")')
+
+                                        for artefacto in artefactos:
+                                            artifact_id = artefacto["id"]
+                                            target = targets[artifact_id]
+                                            app_name = target["appName"]
+                                            lineas.append("apps_instaladas = AdminApp.list().splitlines()")
+                                            lineas.append('if "{0}" in apps_instaladas:'.format(app_name))
+                                            lineas.append('    print("CHECK verify OK {0}")'.format(app_name))
+                                            lineas.append("else:")
+                                            lineas.append('    print("CHECK verify FALLA {0} no aparece en AdminApp.list() despues de save()")'.format(app_name))
+
+                                        with open(guion_local, "w") as f:
+                                            f.write("\n".join(lineas) + "\n")
+                                        ARMAR_GUION
+                                        if [ ! -s "$guion_local" ]; then
+                                          echo "##vso[task.logissue type=error]No se pudo generar el guion Jython en el agente."
+                                          exit 1
+                                        fi
+
+                                        echo "=== Desinstalar e instalar (build ${BUILD_ID}) ==="
+                                        echo "Si cualquier install() falla, no se llama a AdminConfig.save()."
+
+                                        # Tamaño local del guion (para validar la transferencia byte a byte).
+                                        guion_tam_local="$(wc -c < "$guion_local" | tr -d '[:space:]')"
+                                        case "$guion_tam_local" in
+                                          "" | 0 | *[!0-9]*)
+                                            echo "##vso[task.logissue type=error]Tamaño del guion Jython inválido o vacío."
+                                            exit 1 ;;
+                                        esac
+
+                                        # Ruta del '.part' remoto: nombre fijo por build+PID del agente. Debe
+                                        # ir en un directorio escribible por WSADMIN_USER. Se calcula aquí
+                                        # (solo variables del agente, sin lógica remota citada).
+                                        guion_remoto_part="/tmp/wsadmin_apply_${BUILD_ID}_$$.py.part"
+
+                                        # ---- FASE A (Jython): TRANSPORTE PURO ----
+                                        # El guion viaja por stdin de ssh (la tubería). El comando remoto es
+                                        # 'dd of=<part>' SIN heredoc, por eso stdin queda libre para los datos.
+                                        # No hay script multilínea citado: solo un único argumento 'dd ...'
+                                        # cuyo reensamblado por SSH es inequívoco (sin espacios frágiles salvo
+                                        # el de 'of=', que es una sola palabra).
+                                        dd if="$guion_local" bs=65536 2>/dev/null | ssh \
+                                          -o BatchMode=yes \
+                                          -o ConnectTimeout=10 \
+                                          -o StrictHostKeyChecking=yes \
+                                          "${SSH_USER}@${SSH_HOST}" \
+                                          sudo -n -u "${WSADMIN_USER}" dd "of=${guion_remoto_part}" bs=65536 \
+                                          >"$salida" 2>"$errores"
+                                        # PIPESTATUS se captura COMPLETO en una sola asignacion,
+                                        # inmediatamente despues de la tuberia (cualquier comando
+                                        # intermedio lo sobrescribiria).
+                                        estado_pipe=("${PIPESTATUS[@]}")
+                                        cod_dd="${estado_pipe[0]}"
+                                        cod_ssh="${estado_pipe[1]}"
+
+                                        # Manejo de error unificado: ante fallo de 'dd', fallo de SSH
+                                        # (incluido 255 = no se abrio la conexion) o interrupcion, se
+                                        # intenta limpiar el '.part' en una 2ª conexion y NO se avanza
+                                        # a la instalacion.
+                                        if [ "$cod_dd" -ne 0 ] || [ "$cod_ssh" -ne 0 ]; then
+                                          if [ "$cod_ssh" -eq 255 ]; then
+                                            echo "##vso[task.logissue type=error]Transporte del guion Jython: no se pudo abrir la conexión SSH como ${SSH_USER} (ssh=255)."
+                                          else
+                                            echo "##vso[task.logissue type=error]Transporte del guion Jython falló o se interrumpió (dd=${cod_dd} ssh=${cod_ssh}); no se avanza a instalación."
+                                          fi
+                                          [ -s "$errores" ] && echo "Detalle: $(head -c 300 "$errores" | tr '\r\n' '  ')"
+                                          # Limpieza del '.part' en 2ª conexión (best-effort), sin heredoc.
+                                          ssh -o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=yes \
+                                            "${SSH_USER}@${SSH_HOST}" \
+                                            sudo -n -u "${WSADMIN_USER}" rm -f -- "${guion_remoto_part}" >/dev/null 2>&1 || true
+                                          exit 1
+                                        fi
+
+                                        # ---- FASE B (Jython): VALIDAR TAMAÑO Y EJECUTAR ----
+                                        # 2a conexión SIN tubería de datos: el heredoc 'REMOTE' es el único
+                                        # ocupante de stdin de ssh y transporta el guion de control. Compara el
+                                        # tamaño del '.part' con el local; si coincide, lo renombra al nombre
+                                        # final y ejecuta wsadmin. Si no coincide (truncado), falla y limpia.
+                                        # Argumentos posicionales a 'sh -s' ($1/$2/$3); el guion remoto no cita
+                                        # rutas con espacios frágiles.
+                                        ssh \
+                                          -o BatchMode=yes \
+                                          -o ConnectTimeout=10 \
+                                          -o StrictHostKeyChecking=yes \
+                                          "${SSH_USER}@${SSH_HOST}" \
+                                          sudo -n -u "${WSADMIN_USER}" /bin/sh -s -- \
+                                            "${WSADMIN_PATH}" "${guion_remoto_part}" "${guion_tam_local}" \
+                                          <<'REMOTE' >"$salida" 2>"$errores"
+                                        set -u
+
+                                        ruta="$1"; part="$2"; tam_local="$3"
+
+                                        echo "IDENTIDAD $(id -un)"
+
+                                        if [ ! -x "$ruta" ]; then
+                                          echo "CHECK deploy FALLA wsadmin.sh no existe o no es ejecutable en ${ruta}"
+                                          rm -f -- "$part"
+                                          exit 0
+                                        fi
+
+                                        if [ ! -f "$part" ]; then
+                                          echo "CHECK deploy FALLA no existe el '.part' del guion ${part}"
+                                          exit 0
+                                        fi
+
+                                        tam_remoto="$(wc -c < "$part" | tr -d '[:space:]')"
+                                        if [ "$tam_remoto" != "$tam_local" ]; then
+                                          echo "CHECK deploy FALLA guion truncado (local=${tam_local} remoto=${tam_remoto})"
+                                          rm -f -- "$part"
+                                          exit 0
+                                        fi
+
+                                        guion="${part%.part}"
+                                        salida_wsadmin="${guion}.out"
+                                        if ! mv -- "$part" "$guion"; then
+                                          echo "CHECK deploy FALLA no se pudo renombrar ${part} a ${guion}"
+                                          rm -f -- "$part"
+                                          exit 0
+                                        fi
+                                        : > "$salida_wsadmin" 2>/dev/null
+                                        trap 'rm -f -- "$guion" "$salida_wsadmin"' EXIT
+                                        chmod 700 -- "$guion" 2>/dev/null || true
+
+                                        "$ruta" -lang jython -f "$guion" -conntype NONE >"$salida_wsadmin" 2>&1
+                                        codigo=$?
+                                        cat -- "$salida_wsadmin"
+                                        if [ "$codigo" -ne 0 ]; then
+                                          echo "CHECK deploy FALLA wsadmin.sh terminó con código ${codigo}"
+                                          echo "SALIDA_WSADMIN_BEGIN"
+                                          head -c 4000 -- "$salida_wsadmin" | tr '\r' ' '
+                                          echo ""
+                                          echo "SALIDA_WSADMIN_END"
+                                        fi
+                                        REMOTE
+                                        codigo=$?
+
+                                        bloqueo=""
+                                        if [ "$codigo" -eq 255 ]; then
+                                          bloqueo="no se pudo abrir la conexión SSH como ${SSH_USER}"
+                                        elif ! grep -qx "IDENTIDAD ${WSADMIN_USER}" "$salida"; then
+                                          bloqueo="no es posible ejecutar como ${WSADMIN_USER} sin interacción con 'sudo -n' desde ${SSH_USER} (código ${codigo})"
+                                        fi
+                                        detalle_wsadmin="$(sed -n '/^SALIDA_WSADMIN_BEGIN$/,/^SALIDA_WSADMIN_END$/p' "$salida" | sed '1d;$d')"
+
+                                        echo "=== Resumen ==="
+                                        if [ -n "$bloqueo" ]; then
+                                          echo "##vso[task.logissue type=error]Desinstalar/instalar: BLOQUEADA (${bloqueo})."
+                                          exit 1
+                                        fi
+
+                                        if ! grep -qx "CHECK save OK" "$salida"; then
+                                          echo "##vso[task.logissue type=error]El despliegue no terminó con AdminConfig.save(); revise la salida de wsadmin.sh."
+                                          if [ -n "$detalle_wsadmin" ]; then
+                                            echo "=== Salida de wsadmin.sh (truncada) ==="
+                                            echo "$detalle_wsadmin"
+                                          fi
+                                          exit 1
+                                        fi
+
+                                        if grep -q '^CHECK verify FALLA' "$salida"; then
+                                          echo "##vso[task.logissue type=error]Se guardó la configuración, pero al menos una app no aparece en AdminApp.list(); revise antes de reiniciar."
+                                          grep '^CHECK verify FALLA' "$salida"
+                                          exit 1
+                                        fi
+
+                                        grep '^CHECK ' "$salida"
+                                        echo "OK: desinstalar/instalar/save/verificación completados. FALTA el reinicio manual (paso separado, ver DISENO_APPLY.md)."
+                                      displayName: 'Uninstall + install + save (no restart; manual step pending)'
+                                      env:
+                                        SSH_USER: ${{ env.value.sshUser }}
+                                        SSH_HOST: ${{ env.value.sshHost }}
+                                        WSADMIN_USER: ${{ env.value.nfsReadAsUser }}
+                                        WSADMIN_PATH: ${{ env.value.deploy.wsadminPath }}
+                                        NFS_PATH: ${{ env.value.nfsPath }}
+                                        BUILD_ID: '$(Build.BuildId)'
+                                        # Datos para armar el guion Jython en el agente (python3), en vez de
+                                        # directivas de plantilla dentro del heredoc remoto.
+                                        DEPLOY_ARTIFACTS: ${{ convertToJson(parameters.deployArtifacts) }}
+                                        TARGETS_JSON: ${{ convertToJson(env.value.deploy.targets) }}
+                                        TOPOLOGY: ${{ env.value.deploy.topology }}
+                                        CLUSTER_NAME: ${{ coalesce(env.value.deploy.clusterName, '') }}
+
+                      # Paso 6 del diseño: reinicio manual, separado del apply. Nunca se dispara
+                      # automaticamente despues de save(); requiere su propia aprobacion en el
+                      # mismo Environment (se dispara manualmente cuando decidas, para poder
+                      # coordinar con otros repos/PRs que tambien deban reiniciar). Topologia
+                      # cluster vs standalone: ver DISENO_APPLY.md (sync de nodos antes del
+                      # reinicio en cluster sigue sin implementar; este paso cubre standalone).
+                      - stage: CDRestart
+                        displayName: 'CD restart (manual, separate from apply)'
+                        dependsOn: CDApply
+                        # 'enableRestart' (parameter boolean, default false) es un seguro
+                        # EN YAML: con false, este stage ni siquiera se compila/ejecuta. Es
+                        # COMPLEMENTARIO a la aprobación del Environment (que no se puede
+                        # verificar desde aquí sin acceso a Azure DevOps); no la sustituye.
+                        condition: and(succeeded(), ${{ eq(parameters.enableRestart, true) }})
+                        jobs:
+                          - deployment: RestartServer
+                            displayName: 'Restart WebSphere server (manual approval)'
+                            environment: ${{ env.value.deploy.azureEnvironment }}
+                            pool:
+                              name: ${{ parameters.agentPool }}
+                            strategy:
+                              runOnce:
+                                deploy:
+                                  steps:
+                                    - bash: |
+                                        set -uo pipefail
+
+                                        valida() {
+                                          local nombre="$1" valor="$2" patron="$3"
+                                          if ! [[ "$valor" =~ $patron ]]; then
+                                            echo "ERROR: El valor de ${nombre} no es válido."
+                                            exit 1
+                                          fi
+                                        }
+
+                                        valida RESTART_USER "${RESTART_USER}" '^[a-z_][a-z0-9_-]*$'
+                                        if [[ "${RESTART_USER}" == "root" ]]; then
+                                          echo "ERROR: No se permite comprobar como root."
+                                          exit 1
+                                        fi
+
+                                        command -v python3 >/dev/null || {
+                                          echo "##vso[task.logissue type=error]python3 no está instalado."
+                                          exit 1
+                                        }
+
+                                        TARGET="$(python3 -c '
+                                        import json, sys
+                                        targets = json.loads(sys.argv[1])
+                                        primero = next(iter(targets.values()))
+                                        print(primero["target"])
+                                        ' "${TARGETS_JSON}")"
+                                        if [ -z "$TARGET" ]; then
+                                          echo "##vso[task.logissue type=error]No se pudo obtener 'target' desde TARGETS_JSON."
+                                          exit 1
+                                        fi
+
+                                        salida="$(mktemp)"
+                                        errores="$(mktemp)"
+                                        trap 'rm -f -- "$salida" "$errores"' EXIT
+
+                                        # El nombre del servidor sale del campo 'target' ya validado
+                                        # (formato cell=...,node=...,server=...), no es un dato nuevo.
+                                        servidor_objetivo="$(printf '%s' "${TARGET}" | sed -n 's/.*server=\([^,]*\).*/\1/p')"
+                                        if [ -z "$servidor_objetivo" ]; then
+                                          echo "##vso[task.logissue type=error]No se pudo obtener 'server' desde TARGET='${TARGET}'."
+                                          exit 1
+                                        fi
+
+                                        echo "=== Reinicio de ${servidor_objetivo} (aprobado manualmente) ==="
+
+                                        ssh \
+                                          -o BatchMode=yes \
+                                          -o ConnectTimeout=10 \
+                                          -o StrictHostKeyChecking=yes \
+                                          "${SSH_USER}@${SSH_HOST}" \
+                                          sudo -n -u "${RESTART_USER}" /bin/sh -s -- "${WSADMIN_PATH}" "${servidor_objetivo}" \
+                                          <<'REMOTE' >"$salida" 2>"$errores"
+                                        set -u
+
+                                        wsadmin_path="$1"
+                                        servidor="$2"
+                                        # Mismo patron ya usado para 'wstemp': el perfil es el directorio
+                                        # padre de 'bin' (donde vive wsadmin.sh).
+                                        perfil="$(dirname -- "$(dirname -- "$wsadmin_path")")"
+
+                                        echo "IDENTIDAD $(id -un)"
+
+                                        stopserver="${perfil}/bin/stopServer.sh"
+                                        startserver="${perfil}/bin/startServer.sh"
+                                        if [ ! -x "$stopserver" ] || [ ! -x "$startserver" ]; then
+                                          echo "CHECK restart FALLA stopServer.sh/startServer.sh no existen o no son ejecutables en ${perfil}/bin"
+                                          exit 0
+                                        fi
+
+                                        if ! "$stopserver" "$servidor"; then
+                                          echo "CHECK restart FALLA stopServer.sh terminó con error para ${servidor}"
+                                          exit 0
+                                        fi
+
+                                        if ! "$startserver" "$servidor"; then
+                                          echo "CHECK restart FALLA startServer.sh terminó con error para ${servidor}; el servidor pudo quedar detenido"
+                                          exit 0
+                                        fi
+
+                                        echo "CHECK restart OK ${servidor} detenido y arrancado de nuevo"
+                                        REMOTE
+                                        codigo=$?
+
+                                        bloqueo=""
+                                        if [ "$codigo" -eq 255 ]; then
+                                          bloqueo="no se pudo abrir la conexión SSH como ${SSH_USER}"
+                                        elif ! grep -qx "IDENTIDAD ${RESTART_USER}" "$salida"; then
+                                          bloqueo="no es posible ejecutar como ${RESTART_USER} sin interacción con 'sudo -n' desde ${SSH_USER} (código ${codigo})"
+                                        fi
+
+                                        echo "=== Resumen ==="
+                                        if [ -n "$bloqueo" ]; then
+                                          echo "##vso[task.logissue type=error]Reinicio BLOQUEADA (${bloqueo})."
+                                          if [ -s "$errores" ]; then
+                                            echo "Detalle: $(head -c 300 "$errores" | tr '\r\n' '  ')"
+                                          fi
+                                          exit 1
+                                        fi
+
+                                        resultado="$(grep -m1 '^CHECK restart ' "$salida" || true)"
+                                        echo "${resultado#CHECK restart }"
+                                        case "$resultado" in
+                                          "CHECK restart OK"*) echo "OK: servidor reiniciado. Verificar health checks manualmente (ver DISENO_APPLY.md)." ;;
+                                          *)
+                                            echo "##vso[task.logissue type=error]Reinicio falló: ${resultado#CHECK restart }"
+                                            exit 1
+                                            ;;
+                                        esac
+                                      displayName: 'Restart server (manual, requires approval)'
+                                      env:
+                                        SSH_USER: ${{ env.value.sshUser }}
+                                        SSH_HOST: ${{ env.value.sshHost }}
+                                        RESTART_USER: ${{ env.value.nfsReadAsUser }}
+                                        WSADMIN_PATH: ${{ env.value.deploy.wsadminPath }}
+                                        # Todos los artefactos de este ambiente comparten 'server' (mismo
+                                        # servidor standalone o mismo miembro/cluster). Se pasan todos los
+                                        # targets como JSON (mismo patron ya usado en CDValidate con
+                                        # convertToJson) y el script toma el primero: mas simple y seguro
+                                        # que generar una clave de mapa con each/if (no probado en este
+                                        # archivo para 'env:', solo para listas).
+                                        TARGETS_JSON: ${{ convertToJson(env.value.deploy.targets) }}
